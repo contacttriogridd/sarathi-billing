@@ -84,6 +84,13 @@ function LabourInner() {
   const rows = useMemo(() => siteRows.filter((l) => matches(q, l.name, l.labour_code, l.trade, l.phone)), [siteRows, q]);
   const hiddenCount = projectId && !showAll ? labourers.filter((l) => l.active).length - siteRows.filter((l) => l.active).length : 0;
   const dayTotals = useMemo(() => summariseAttendance(siteRows.map((l) => dayMap.get(l.id)).filter((a): a is Attendance => !!a)), [siteRows, dayMap]);
+  // advances given on this date, per labourer
+  const dayAdvances = useMemo(() => {
+    const m = new Map<string, number>();
+    labourPayments.forEach((p) => { if (p.kind === 'Advance' && p.payment_date === date) m.set(p.labourer_id, (m.get(p.labourer_id) ?? 0) + p.amount); });
+    return m;
+  }, [labourPayments, date]);
+  const dayAdvanceTotal = siteRows.reduce((s, l) => s + (dayAdvances.get(l.id) ?? 0), 0);
   const unmarked = siteRows.filter((l) => !dayMap.get(l.id) && l.active);
   const siteProjects = useMemo(() => projects.filter((p) => (p.status !== 'Completed' && p.status !== 'Cancelled') || p.id === projectId), [projects, projectId]);
 
@@ -196,6 +203,7 @@ function LabourInner() {
             <span className={cn('rounded-full px-3 py-1.5 text-sm ring-1 ring-inset', shiftTone(0).cell)}>Absent <b className="num">{dayTotals.absent}</b></span>
             <span className="rounded-full bg-white px-3 py-1.5 text-sm ring-1 ring-border">Not marked <b className="num">{unmarked.length}</b></span>
             <span className="rounded-full bg-white px-3 py-1.5 text-sm ring-1 ring-border">Wages <b className="num">{inr(dayTotals.wages, 0)}</b>{dayTotals.otHours > 0 ? ` · ${fmtHours(dayTotals.otHours)} OT` : ''}</span>
+            {dayAdvanceTotal > 0 && <span className="rounded-full bg-amber-50 px-3 py-1.5 text-sm text-amber-800 ring-1 ring-inset ring-amber-200">Advances <b className="num">{inr(dayAdvanceTotal, 0)}</b></span>}
             {unmarked.length > 0 && (
               <button onClick={() => setConfirmAll(true)} className="ml-auto flex h-9 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-sm font-semibold text-white hover:bg-emerald-700"><CheckCheck size={16} />Mark {unmarked.length} × 1 shift</button>
             )}
@@ -226,12 +234,13 @@ function LabourInner() {
                       </div>
                       <p className="num ml-auto shrink-0 text-sm font-semibold sm:hidden">{rec ? inr(rec.amount, 0) : ''}</p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <ShiftButtons value={rec?.shifts ?? null} onChange={(n) => mark(l, n)} disabled={busy.has(key)} />
                       {rec && rec.shifts > 0 && !([0.5, 1, 1.5, 2] as number[]).includes(rec.shifts) && <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700">{fmtShifts(rec.shifts)}</span>}
                       {rec && rec.overtime_hours > 0 && <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700">+{fmtHours(rec.overtime_hours)} OT</span>}
+                      {(dayAdvances.get(l.id) ?? 0) > 0 && <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700" title="Advance given on this day">Adv {inr(dayAdvances.get(l.id) ?? 0, 0)}</span>}
                       <p className="num hidden w-20 text-right text-sm font-semibold sm:block">{rec ? inr(rec.amount, 0) : '—'}</p>
-                      <button onClick={() => setDayEdit(l)} className="ml-auto grid h-9 w-9 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 sm:ml-0" aria-label={`Overtime, project and notes for ${l.name}`} title="Overtime, project, wage & notes"><MoreHorizontal size={17} /></button>
+                      <button onClick={() => setDayEdit(l)} className="ml-auto grid h-9 w-9 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 sm:ml-0" aria-label={`Overtime, advance, project and notes for ${l.name}`} title="Overtime, advance, project, rate & notes"><MoreHorizontal size={17} /></button>
                     </div>
                   </div>
                 );
@@ -241,7 +250,7 @@ function LabourInner() {
           {hiddenCount > 0 && rows.length > 0 && (
             <button onClick={() => setShowAll(true)} className="text-sm font-medium text-brand-navy-3 hover:underline">Show all labourers ({hiddenCount} more at other sites)</button>
           )}
-          <p className="text-xs text-muted-foreground">Tap the shifts worked (½, 1, 1½, 2) or Absent — it saves straight away. Wages = shifts × wage per shift. Use ⋯ for any other number of shifts, overtime, a different site or the day&apos;s rate.</p>
+          <p className="text-xs text-muted-foreground">Tap the shifts worked (½, 1, 1½, 2) or Absent — it saves straight away. Wages = shifts × wage per shift. Use ⋯ for any other number of shifts, overtime, an advance, a different site or the day&apos;s rate.</p>
         </div>
       ) : (
         <div className="space-y-4">

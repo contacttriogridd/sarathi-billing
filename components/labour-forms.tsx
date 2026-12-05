@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { DatabaseZap, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -8,7 +8,7 @@ import { useAuth, useData } from '@/components/providers';
 import { Card, ConfirmDialog, Field, NumberInput, SelectNative, Segmented, Spinner, TextInput, Toggle } from '@/components/common';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
-import { LABOUR_PAYMENT_KINDS, LABOUR_TRADES, PAYMENT_METHODS } from '@/lib/constants';
+import { ATTENDANCE_ADVANCE_REF, LABOUR_PAYMENT_KINDS, LABOUR_TRADES, PAYMENT_METHODS } from '@/lib/constants';
 import { LABOUR_OUTDATED_MESSAGE, LABOUR_SETUP_MESSAGE, deleteRow, friendlyError, repriceAttendance, saveAttendance, setLabourRates, upsertRow } from '@/lib/data';
 import { fmtDate, inr, isValidPhone, monthKey, todayISO } from '@/lib/format';
 import { MAX_SHIFTS, SHIFT_OPTIONS, attendanceAmount, fmtShifts, labourBalance, sameTrade, shiftNumber, shiftTone, suggestedOvertimeRate, tradeRate } from '@/lib/labour';
@@ -185,48 +185,83 @@ export function AttendanceDialog({ open, onOpenChange, labourer, date, record, d
   open: boolean; onOpenChange: (o: boolean) => void; labourer: Labourer | null; date: string; record?: Attendance | null; defaultProjectId?: string | null; onSaved?: (a: Attendance) => void;
 }) {
   const { isAdmin } = useAuth();
-  const { projects, refresh } = useData();
+  const { projects, labourPayments, refresh } = useData();
   const [shifts, setShifts] = useState(1);
   const [projectId, setProjectId] = useState('');
   const [ot, setOt] = useState(0);
   const [wage, setWage] = useState(0);
   const [otRate, setOtRate] = useState(0);
+  const [advance, setAdvance] = useState(0);
+  const [advanceMethod, setAdvanceMethod] = useState<string>('Cash');
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
 
+  // advances given to this labourer on this day: the one entered here, and any recorded through "Pay / advance"
+  const dayAdvances = useMemo(() => (labourer ? labourPayments.filter((p) => p.labourer_id === labourer.id && p.payment_date === date && p.kind === 'Advance') : []), [labourPayments, labourer, date]);
+  const dayAdvance = dayAdvances.find((p) => p.reference === ATTENDANCE_ADVANCE_REF) ?? null;
+  const otherAdvances = dayAdvances.filter((p) => p !== dayAdvance).reduce((s, p) => s + p.amount, 0);
+
+  // fill the form once per opening (per labourer and day): background refreshes while the dialog is open must not wipe what is being typed
+  const filledFor = useRef<string | null>(null);
   useEffect(() => {
-    if (!open || !labourer) return;
+    if (!open || !labourer) { filledFor.current = null; return; }
+    const key = `${labourer.id}|${date}`;
+    if (filledFor.current === key) return;
+    filledFor.current = key;
     setShifts(record?.shifts ?? 1);
     setProjectId(record ? record.project_id ?? '' : defaultProjectId ?? labourer.default_project_id ?? '');
     setOt(record?.overtime_hours ?? 0);
     setWage(record?.daily_wage ?? labourer.daily_wage);
     setOtRate(record?.overtime_rate ?? labourer.overtime_rate);
+    setAdvance(dayAdvance?.amount ?? 0);
+    setAdvanceMethod(dayAdvance?.method ?? 'Cash');
     setNotes(record?.notes ?? '');
-  }, [open, labourer, record, defaultProjectId]);
+  }, [open, labourer, date, record, defaultProjectId, dayAdvance]);
 
   if (!labourer) return null;
   const absent = shifts <= 0;
   const amount = attendanceAmount(shifts, wage, ot, otRate);
   const future = date > todayISO();
+  const advanceChanged = advance !== (dayAdvance?.amount ?? 0) || (!!dayAdvance && advance > 0 && advanceMethod !== dayAdvance.method);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (future) return toast.error('Attendance cannot be marked for a future date');
     if (!(shifts >= 0 && shifts <= MAX_SHIFTS)) return toast.error(`Shifts must be between 0 and ${MAX_SHIFTS}`);
     if (ot < 0 || ot > 24) return toast.error('Overtime must be between 0 and 24 hours');
+    if (advance < 0) return toast.error('Advance cannot be negative');
     setBusy(true);
+    let saved: Attendance | undefined;
     try {
-      const [saved] = await saveAttendance([{ labourer_id: labourer.id, work_date: date, shifts, project_id: projectId || null, overtime_hours: absent ? 0 : ot, daily_wage: wage, overtime_rate: otRate, notes: notes.trim() }]);
-      await refresh('attendance', 'expenses');
-      toast.success(`${labourer.name} · ${absent ? 'Absent' : fmtShifts(shifts)} on ${fmtDate(date)}${saved && saved.amount > 0 ? ` · ${inr(saved.amount)} added to expenses` : ''}`);
-      if (saved) onSaved?.(saved);
-      onOpenChange(false);
+      [saved] = await saveAttendance([{ labourer_id: labourer.id, work_date: date, shifts, project_id: projectId || null, overtime_hours: absent ? 0 : ot, daily_wage: wage, overtime_rate: otRate, notes: notes.trim() }]);
     } catch (err) {
       toast.error(friendlyError(err));
-    } finally {
       setBusy(false);
+      return;
     }
+    let advanceNote = '';
+    try {
+      if (advanceChanged) {
+        if (advance > 0) {
+          await upsertRow('labour_payments', {
+            ...(dayAdvance ? { id: dayAdvance.id } : {}), labourer_id: labourer.id, project_id: projectId || null, payment_date: date,
+            kind: 'Advance', amount: advance, method: advanceMethod, reference: ATTENDANCE_ADVANCE_REF, notes: dayAdvance?.notes ?? '',
+          });
+          advanceNote = ` · ${inr(advance)} advance recorded`;
+        } else if (dayAdvance) {
+          await deleteRow('labour_payments', dayAdvance.id);
+          advanceNote = ' · advance removed';
+        }
+      }
+    } catch (err) {
+      toast.error(`Attendance saved, but the advance was not: ${friendlyError(err)}`);
+    }
+    await refresh('attendance', 'expenses', ...(advanceChanged ? (['labourPayments'] as const) : []));
+    toast.success(`${labourer.name} · ${absent ? 'Absent' : fmtShifts(shifts)} on ${fmtDate(date)}${saved && saved.amount > 0 ? ` · ${inr(saved.amount)} added to expenses` : ''}${advanceNote}`);
+    if (saved) onSaved?.(saved);
+    setBusy(false);
+    onOpenChange(false);
   };
 
   return (
@@ -255,11 +290,20 @@ export function AttendanceDialog({ open, onOpenChange, labourer, date, record, d
             </Field>
             <Field label="Overtime hours (optional)"><NumberInput value={absent ? 0 : ot} onValue={(v) => setOt(v ?? 0)} allowEmpty placeholder="0" disabled={absent} /></Field>
             <Field label="Overtime rate (₹ / hour)"><NumberInput value={otRate} onValue={(v) => setOtRate(v ?? 0)} allowEmpty placeholder="0" /></Field>
+            <Field label="Advance given today (₹)" hint={otherAdvances > 0 ? `Also ${inr(otherAdvances)} advance recorded for this day under Pay / advance` : 'Optional. Reduces what you owe the labourer; not an extra expense.'}>
+              <NumberInput value={advance} onValue={(v) => setAdvance(v ?? 0)} allowEmpty placeholder="0" />
+            </Field>
+            <Field label="Advance paid by">
+              <SelectNative value={advanceMethod} onChange={(e) => setAdvanceMethod(e.target.value)} disabled={!(advance > 0)}>
+                {PAYMENT_METHODS.map((m) => <option key={m}>{m}</option>)}
+              </SelectNative>
+            </Field>
             <Field label="Wage per shift for this day (₹)" hint={wage !== labourer.daily_wage ? `Labourer's current rate is ${inr(labourer.daily_wage)} per shift` : undefined}><NumberInput value={wage} onValue={(v) => setWage(v ?? 0)} /></Field>
             <div className="flex flex-col justify-end rounded-xl bg-slate-50 px-4 py-3">
               <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Wages for the day</p>
               <p className="num text-xl font-semibold text-brand-ink">{inr(amount)}</p>
               <p className="num text-[11px] text-muted-foreground">{absent ? 'Absent — no wage' : `${shiftNumber(shifts)} × ${inr(wage, 0)}${ot > 0 ? ` + ${ot} h × ${inr(otRate, 0)}` : ''}`}</p>
+              {advance > 0 && <p className="num mt-1 text-[11px] font-medium text-amber-700">Advance {inr(advance, 0)} · {amount - advance >= 0 ? `${inr(amount - advance, 0)} left to pay for the day` : `${inr(advance - amount, 0)} more than the day's wage`}</p>}
             </div>
             <Field label="Notes" className="sm:col-span-2"><TextInput value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Work done, reason for absence…" /></Field>
             {future && <p className="rounded-xl bg-amber-50 px-4 py-2.5 text-sm text-amber-800 sm:col-span-2">This date is in the future — attendance can only be marked for today or earlier.</p>}

@@ -56,6 +56,8 @@ export const LABOUR_TRADES = [
 export const STANDARD_WAGE_PER_SHIFT: Record<string, number> = { helper: 700 };
 export const ATTENDANCE_STATUSES = ['Present', 'Half day', 'Absent'] as const;
 export const LABOUR_PAYMENT_KINDS = ['Wages', 'Advance'] as const;
+/** Reference on an advance entered together with a day's attendance, so the day's dialog can find and edit it. */
+export const ATTENDANCE_ADVANCE_REF = 'Attendance';
 export const GST_RATES = [0, 5, 12, 18, 28];
 
 export const CONSTRUCTION_STAGES = [
